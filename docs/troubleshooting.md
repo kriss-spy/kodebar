@@ -17,8 +17,13 @@ changes the base directory. Provider setup and data sources are described in
 
 ## Antigravity does not appear
 
-Run `agy` in a terminal and complete Google sign-in. Kodebar reads the unlocked
-Linux Secret Service item with `service=gemini` and `username=antigravity`.
+Use **Sign in with agy** on the Antigravity card or run `agy login`.
+Check the session with `agy login --status`. The **Log out** button asks for
+confirmation before running `agy logout`, which signs out the CLI too.
+
+Kodebar searches Linux Secret Service under `service=gemini`. It checks
+`username=antigravity` first, then `username=antigravity-unified`.
+Google can deny Hub quota access to the unified client even when `agy` works.
 If no item exists, it reads
 `~/.gemini/antigravity-cli/antigravity-oauth-token`.
 
@@ -123,7 +128,10 @@ Kodebar stores its own session in
 `${XDG_CONFIG_HOME:-$HOME/.config}/kodebar/fish-audio.json` with mode `0600`.
 It refreshes this session automatically before the access token expires.
 It never reads or changes another MCP client's credentials.
-Run the login command again to select another team or replace a revoked session.
+If Fish Audio rejects the refresh token with `invalid_grant`, select **Reconnect Fish Audio**.
+Approve Kodebar for your team. The widget checks the balance immediately after login.
+Overlapping polls wait for the first refresh to save the new token.
+**Log out** removes only Kodebar's local Fish Audio session.
 
 The Probe calls `get_credit_balance` on `https://api.fish.audio/mcp`.
 The Provider Card shows remaining package credits, extra credits, and the package reset date.

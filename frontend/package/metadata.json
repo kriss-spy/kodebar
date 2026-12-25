@@ -14,7 +14,7 @@
         "Id": "io.github.kriss_spy.kodebar",
         "License": "MIT",
         "Name": "Kodebar",
-        "Version": "0.3.0",
+        "Version": "0.4.0",
         "Website": "https://github.com/kriss-spy/kodebar"
     },
     "X-Plasma-API-Minimum-Version": "6.0"

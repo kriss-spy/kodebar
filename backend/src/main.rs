@@ -40,7 +40,16 @@ enum Command {
     },
     /// Write the snapshot to the cache file only, with no stdout output.
     /// Intended for use by a systemd timer.
-    Poll,
+    Poll {
+        /// Discard the previous account's data and retry delay after an account change.
+        #[arg(long, value_parser = ["antigravity", "chatgpt", "x_premium", "fish_audio", "opencode_go"])]
+        account_changed: Option<String>,
+    },
+    /// Disconnect Kodebar's local Fish Audio session.
+    Logout {
+        #[arg(value_parser = ["fish-audio"])]
+        provider: String,
+    },
     /// Configure a provider through a guided browser flow.
     Login {
         /// Provider to configure.
@@ -334,12 +343,21 @@ fn merge_probe_result_at(
         }
         Err(error) => {
             let message = probe_error_message(&error);
-            let entry = match prior {
+            let mut entry = match prior {
                 Some(prior) => ProviderEntry::stale_from_prior(prior),
                 None => ProviderEntry::fresh(empty_payload, now_iso()).stale_with_no_prior(),
             }
-            .with_error(message)
-            .after_failure(now);
+            .with_error(message);
+            // Missing local credentials incur no provider request. Recheck after login.
+            if matches!(
+                error,
+                ProbeError::NoCredentials(_) | ProbeError::KeyringUnavailable(_)
+            ) {
+                entry.retry_after = None;
+                entry.consecutive_failures = 0;
+            } else {
+                entry = entry.after_failure(now);
+            }
             providers.insert(provider_id.into(), entry);
         }
     }
@@ -447,7 +465,7 @@ fn build_snapshot<D, G, H, A>(
     dashboard_client: Arc<D>,
     go_client: Arc<G>,
     chatgpt_client: Arc<H>,
-    dashboard_credentials_path: &Path,
+    account_changed: Option<&str>,
     opencode_auth_path: Result<PathBuf, ProbeError>,
     chatgpt_auth_path: Result<PathBuf, ProbeError>,
     antigravity_probe: A,
@@ -459,7 +477,10 @@ where
     A: FnOnce() -> Result<AntigravityPayload, ProbeError> + Send + 'static,
 {
     let mut prior = load_prior_snapshot().providers;
-    let zen_credentials_path = dashboard_credentials_path.to_owned();
+    if let Some(provider) = account_changed {
+        prior.remove(provider);
+    }
+    let zen_credentials_path = probe::opencode_dashboard::default_credentials_path();
     let tasks = vec![
         ProbeTask::new(
             "fish_audio",
@@ -542,6 +563,10 @@ fn load_prior_snapshot() -> Snapshot {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Some(Command::Logout { .. }) = &cli.command {
+        let path = probe::fish_audio::credential_path().map_err(|error| error.user_message())?;
+        return probe::fish_audio::logout(&path).map_err(|error| error.user_message());
+    }
     if let Some(Command::Login {
         provider: LoginProvider::FishAudio,
     }) = &cli.command
@@ -596,7 +621,10 @@ fn run(cli: Cli) -> Result<(), String> {
         Arc::new(dashboard_client),
         Arc::new(go_client),
         Arc::new(chatgpt_client),
-        &probe::opencode_dashboard::default_credentials_path(),
+        match &cli.command {
+            Some(Command::Poll { account_changed }) => account_changed.as_deref(),
+            _ => None,
+        },
         probe::opencode_auth::default_auth_path(),
         probe::chatgpt::default_auth_path(),
         move || antigravity::run(&antigravity_client),
@@ -613,11 +641,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("{}", render_human(&snapshot));
             }
         }
-        Some(Command::Poll) => {
+        Some(Command::Poll { .. }) => {
             let dir = default_cache_dir()?;
             persist_snapshot(&dir, &snapshot, &SessionBusSnapshotNotifier)?;
         }
-        Some(Command::Login { .. }) => unreachable!("login returned before probing"),
+        Some(Command::Login { .. } | Command::Logout { .. }) => unreachable!(),
         // Bare `kodebar` defaults to the status invocation: write the cache
         // then print the human-readable summary.
         None => {
@@ -1005,6 +1033,18 @@ mod tests {
                 .unwrap()
                 .contains("timed out")
         );
+    }
+
+    #[test]
+    fn missing_credentials_do_not_delay_sign_in() {
+        let payload = ProviderPayload::Antigravity(AntigravityPayload::empty());
+        let prior = ProviderEntry::fresh(payload.clone(), "2026-08-22T01:02:03Z".into());
+        let task = ProbeTask::new("antigravity", Some(prior), payload, || {
+            Err(ProbeError::NoCredentials("sign in with agy".into()))
+        });
+        let providers = run_probe_tasks(vec![task], Duration::from_secs(1));
+        assert!(providers["antigravity"].stale);
+        assert_eq!(providers["antigravity"].retry_after, None);
     }
 
     #[test]

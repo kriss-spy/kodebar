@@ -9,6 +9,30 @@ const PROVIDERS = [
     { id: "chatgpt", title: qsTr("ChatGPT"), compactTitle: qsTr("ChatGPT"), icon: "../images/provider-chatgpt.svg", setup: qsTr("Connect your ChatGPT account to see Codex plan limits") },
 ];
 
+// Only fixed commands can reach the executable data source.
+const ACCOUNT_COMMANDS = {
+    antigravity: { login: "agy login", logout: "agy logout", name: "agy" },
+    chatgpt: { login: "codex login", logout: "codex logout", name: "Codex" },
+    x_premium: { login: "grok login", logout: "grok logout", name: "Grok" },
+    fish_audio: { login: "kodebar login fish-audio", logout: "kodebar logout fish-audio", name: "Fish Audio" },
+    opencode_go: { login: "kodebar login opencode", logout: "opencode auth logout", name: "OpenCode" },
+};
+
+function accountCommand(providerId, logout) {
+    const account = ACCOUNT_COMMANDS[providerId];
+    if (!account || !account.login || !account.logout)
+        return "";
+    // Use the interactive shell so tools installed via nvm and user PATH are available.
+    const command = logout ? account.logout : account.login;
+    return "konsole --separate -e \"$SHELL\" -ic 'command " + command
+        + " && command kodebar poll --account-changed " + providerId + "'";
+}
+
+function logoutConfirmation(providerId) {
+    const account = ACCOUNT_COMMANDS[providerId];
+    return account ? qsTr("Log out of %1?").replace("%1", account.name) : "";
+}
+
 function providerDefinition(providerId) {
     return PROVIDERS.find(function(provider) {
         return provider.id === providerId;
@@ -191,18 +215,27 @@ function fishAudioRows(provider, nowMs) {
 }
 
 function card(providerId, provider, nowMs) {
+    const result = usageCard(providerId, provider, nowMs);
+    if (result)
+        result.canLogout = !!ACCOUNT_COMMANDS[providerId] && !(providerId === "antigravity" && !result.connected);
+    return result;
+}
+
+function usageCard(providerId, provider, nowMs) {
     const definition = providerDefinition(providerId);
     if (providerId === "fish_audio") {
         const available = !(provider.stale === true && !provider.lastUpdated);
+        const reconnect = (provider.error || "").toLowerCase().includes("kodebar login fish-audio");
         return {
             providerId: providerId, title: definition.title, rows: fishAudioRows(provider, nowMs),
             stale: provider.stale === true, lastUpdated: provider.lastUpdated || "",
-            error: errorText(provider.error),
+            error: reconnect ? qsTr("Reconnect Fish Audio to update credits.") : String(provider.error || ""),
             detailText: available ? qsTr("%1 · %2 credits remaining").replace("%1", planName(provider.plan))
                 .replace("%2", provider.creditsRemaining) : qsTr("Unavailable"),
             secondaryText: available ? qsTr("%1 · %2 extra credits · %3").replace("%1", provider.teamName)
                 .replace("%2", provider.extraCredits).replace("%3", countdown(provider.resetAt, nowMs)) : "",
-            connected: available && !isAuthenticationError(provider.error), actionLabel: "",
+            connected: available && !reconnect,
+            actionLabel: reconnect ? qsTr("Reconnect Fish Audio") : qsTr("Sign in with Fish Audio"),
         };
     }
     if (providerId === "x_premium") {
@@ -215,21 +248,22 @@ function card(providerId, provider, nowMs) {
             providerId: providerId, title: definition.title, rows: goRows(provider, nowMs),
             stale: provider.stale === true, lastUpdated: provider.lastUpdated || "",
             error: errorText(provider.error), detailText: qsTr("Shared weekly allowance"),
-            secondaryText: breakdown, connected: !isAuthenticationError(provider.error), actionLabel: "",
+            secondaryText: breakdown, connected: !isAuthenticationError(provider.error), actionLabel: qsTr("Sign in with Grok"),
         };
     }
     if (providerId === "antigravity") {
+        const needsLogin = /sign in with agy/i.test(provider.error || "");
         return {
             providerId: providerId,
             title: definition.title,
             rows: antigravityRows(provider, nowMs),
             stale: provider.stale === true,
             lastUpdated: provider.lastUpdated || "",
-            error: errorText(provider.error),
+            error: needsLogin ? qsTr("No usable agy session found.") : String(provider.error || ""),
             detailText: "",
             secondaryText: "",
-            connected: !isAuthenticationError(provider.error),
-            actionLabel: isAuthenticationError(provider.error) ? qsTr("Reconnect Antigravity") : "",
+            connected: !needsLogin,
+            actionLabel: qsTr("Sign in with agy"),
         };
     }
     if (providerId === "opencode_go") {
@@ -243,7 +277,7 @@ function card(providerId, provider, nowMs) {
             detailText: "",
             secondaryText: "",
             connected: !isAuthenticationError(provider.error),
-            actionLabel: isAuthenticationError(provider.error) ? qsTr("Reconnect OpenCode") : "",
+            actionLabel: isAuthenticationError(provider.error) ? qsTr("Reconnect OpenCode") : qsTr("Sign in with OpenCode"),
         };
     }
     if (providerId === "opencode_zen") {
@@ -273,7 +307,7 @@ function card(providerId, provider, nowMs) {
             detailText: planName(provider.planType),
             secondaryText: "",
             connected: !isAuthenticationError(provider.error),
-            actionLabel: isAuthenticationError(provider.error) ? qsTr("Reconnect ChatGPT") : "",
+            actionLabel: isAuthenticationError(provider.error) ? qsTr("Reconnect ChatGPT") : qsTr("Sign in with ChatGPT"),
         };
     }
     return null;
@@ -292,6 +326,8 @@ function setupCard(providerId) {
         secondaryText: qsTr("No Snapshot data yet"),
         connected: false,
         actionLabel: providerId === "antigravity" ? qsTr("Sign in with agy")
+            : providerId === "fish_audio" ? qsTr("Sign in with Fish Audio")
+            : providerId === "x_premium" ? qsTr("Sign in with Grok")
             : providerId === "chatgpt" ? qsTr("Sign in with ChatGPT")
             : providerId === "opencode_go" ? qsTr("Start guided login")
             : "",

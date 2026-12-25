@@ -2,7 +2,7 @@
 
 > Linux-native AI provider usage tracker for the OpenCode ecosystem. Standalone backend + KDE Plasma Plasmoid frontend. No upstream CLI dependency.
 
-**Status:** v0.3.0 includes six Providers, saved manual ordering, and bounded network retries.
+**Status:** v0.4.0 adds account controls to all five visible provider cards.
 
 ---
 
@@ -42,15 +42,19 @@ Kodebar backend (native, DE-agnostic)            →  Plasmoid (QML)
 
 Antigravity, OpenCode Go, and ChatGPT plan usage are the primary quota Providers. OpenCode Zen balance is optional. ChatGPT tracks subscription quota, not pay-as-you-go OpenAI API usage. Claude and OpenRouter remain out of scope. Gemini via API key is not tracked (pay-per-use, no quota window). Other browser-cookie-based providers remain out of scope. X Premium reads the shared subscription allowance through the Grok billing API; legacy X-only plans are not verified.
 
-Antigravity uses its current quota-summary API. Kodebar reads `agy` credentials from Linux Secret Service (`service=gemini`, `username=antigravity`), with `~/.gemini/antigravity-cli/antigravity-oauth-token` as the file fallback. It refreshes expired access tokens in memory without changing the shared session. Token refresh requires matching OAuth client metadata in the private local config or environment; see [Antigravity setup](docs/troubleshooting.md#antigravity-does-not-appear). Legacy Gemini CLI credentials and its retired Code Assist quota endpoint are not used.
+Antigravity uses its current quota-summary API. Kodebar reads `agy` credentials from Linux Secret Service (`service=gemini`, first `username=antigravity`, then `username=antigravity-unified`), with `~/.gemini/antigravity-cli/antigravity-oauth-token` as the file fallback. It refreshes expired access tokens in memory without changing the shared session. Token refresh requires matching OAuth client metadata in the private local config or environment; see [Antigravity setup](docs/troubleshooting.md#antigravity-does-not-appear). Legacy Gemini CLI credentials and its retired Code Assist quota endpoint are not used.
 
 ## Prerequisites
 
-Before the backend can probe anything, you must already have authenticated locally:
+Use **Sign in** on a provider card or run the commands below. The widget opens Konsole using your interactive shell. Install the matching backend and put `kodebar` and the relevant provider CLI on your shell's PATH.
+
+**Log out** asks for confirmation. For ChatGPT, X Premium, and Antigravity, this also signs out Codex, Grok, or agy. OpenCode opens its account picker. Fish Audio removes only Kodebar's local session. When Fish Audio rejects a refresh token, choose **Reconnect Fish Audio** and approve access to your team.
 
 ```bash
-# Antigravity: run agy once and complete Google sign-in.
-agy
+agy login
+grok login
+kodebar login fish-audio
+codex login
 
 kodebar login opencode  # opens the browser, validates the key, writes OpenCode auth.json
 
@@ -106,7 +110,7 @@ create and install the same versioned archive used for KDE Store releases:
 
 ```bash
 frontend/scripts/package-plasmoid.sh
-kpackagetool6 --type Plasma/Applet --install dist/kodebar-0.3.0.plasmoid
+kpackagetool6 --type Plasma/Applet --install dist/kodebar-0.4.0.plasmoid
 ```
 
 The Plasmoid requires the native backend and reads its

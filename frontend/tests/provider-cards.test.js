@@ -211,3 +211,46 @@ assert.equal(reorderedIds.includes("x_premium"), true);
 const reorderedCards = context.cards({ chatgpt: {limits: {}}, fish_audio: {creditsRemaining: 1} }, Date.now(), null, "chatgpt,fish_audio");
 assert.equal(reorderedCards[0].providerId, "chatgpt");
 assert.equal(reorderedCards[1].providerId, "fish_audio");
+
+assert.equal(antigravity.connected, true);
+assert.equal(antigravity.actionLabel, "Sign in with agy");
+const signedOut = context.card("antigravity", {
+    stale: true, error: "sign in with agy to configure Antigravity",
+}, Date.now());
+assert.equal(signedOut.connected, false);
+assert.equal(signedOut.actionLabel, "Sign in with agy");
+const walletError = "could not reach Antigravity keyring";
+assert.equal(context.card("antigravity", { error: walletError }, Date.now()).error, walletError);
+
+for (const [id, login, logout] of [
+    ["chatgpt", "codex login", "codex logout"],
+    ["antigravity", "agy login", "agy logout"],
+    ["x_premium", "grok login", "grok logout"],
+    ["fish_audio", "kodebar login fish-audio", "kodebar logout fish-audio"],
+    ["opencode_go", "kodebar login opencode", "opencode auth logout"],
+]) {
+    const setup = context.setupCard(id);
+    assert.ok(setup.actionLabel);
+    assert.ok(!setup.canLogout);
+    for (const data of [{}, { stale: true, error: "provider returned HTTP 400" }]) {
+        const account = context.card(id, data, Date.now());
+        assert.ok(account.actionLabel);
+        assert.equal(account.canLogout, true);
+    }
+    for (const [isLogout, expected] of [[false, login], [true, logout]]) {
+        const command = context.accountCommand(id, isLogout);
+        assert.ok(command.includes("command " + expected + " && command kodebar poll --account-changed " + id));
+    }
+}
+assert.equal(context.accountCommand("unknown", false), "");
+assert.equal(context.accountCommand("chatgpt; exit", true), "");
+
+const expiredFish = context.card("fish_audio", {
+    stale: true, lastUpdated: "2026-12-04T12:40:27Z", creditsRemaining: 123, plan: "plus",
+    error: "Fish Audio session is no longer valid. Run kodebar login fish-audio to reconnect.",
+}, Date.now());
+assert.equal(expiredFish.connected, false);
+assert.equal(expiredFish.actionLabel, "Reconnect Fish Audio");
+assert.equal(expiredFish.rows.length, 1);
+assert.equal(context.card("fish_audio", {error: "Fish Audio token refresh failed"}, Date.now()).error,
+    "Fish Audio token refresh failed");

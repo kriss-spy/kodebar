@@ -9,6 +9,7 @@ Kirigami.AbstractCard {
     id: root
 
     signal loginRequested(string providerId)
+    signal logoutRequested(string providerId)
     signal rowsExpansionRequested
 
     required property var card
@@ -116,12 +117,36 @@ Kirigami.AbstractCard {
             onClicked: root.rowsExpansionRequested()
         }
 
-        PlasmaComponents.Button {
+        RowLayout {
+            id: actions
+
+            property bool confirmingLogout: false
+
             Layout.alignment: Qt.AlignRight
             visible: root.card.actionLabel.length > 0
-            text: root.card.actionLabel
-            icon.name: "im-user"
-            onClicked: root.loginRequested(root.card.providerId)
+            onVisibleChanged: confirmingLogout = false
+
+            PlasmaComponents.Button {
+                visible: root.card.canLogout === true
+                text: actions.confirmingLogout ? ProviderCards.logoutConfirmation(root.card.providerId) : qsTr("Log out")
+                icon.name: "system-log-out"
+                onClicked: {
+                    if (actions.confirmingLogout)
+                        root.logoutRequested(root.card.providerId)
+                    actions.confirmingLogout = !actions.confirmingLogout
+                }
+            }
+
+            PlasmaComponents.Button {
+                text: actions.confirmingLogout ? qsTr("Cancel") : root.card.actionLabel
+                icon.name: actions.confirmingLogout ? "dialog-cancel" : "im-user"
+                onClicked: {
+                    if (actions.confirmingLogout)
+                        actions.confirmingLogout = false
+                    else
+                        root.loginRequested(root.card.providerId)
+                }
+            }
         }
 
         PlasmaComponents.Label {

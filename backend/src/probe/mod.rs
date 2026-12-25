@@ -27,6 +27,8 @@ pub enum ProbeError {
     /// The Credential File is absent or unreadable. The provider is simply
     /// not configured — do not render a stale entry.
     NoCredentials(String),
+    /// The desktop wallet service could not be reached or searched.
+    KeyringUnavailable(String),
     /// The OAuth refresh token itself is invalid or revoked. This is the one
     /// auth error that is user-facing (PRD §7.7).
     InvalidRefreshToken(String),
@@ -55,6 +57,7 @@ impl ProbeError {
     pub fn user_message(&self) -> String {
         match self {
             Self::NoCredentials(message)
+            | Self::KeyringUnavailable(message)
             | Self::InvalidRefreshToken(message)
             | Self::InvalidCredentials(message)
             | Self::Parse(message)

@@ -37,13 +37,8 @@ PlasmoidItem {
         : Kirigami.Theme.textColor
     readonly property string pollCommand: "systemctl --user start kodebar.service"
 
-    function startGuidedLogin(providerId) {
-        const commands = {
-            "antigravity": "konsole -e agy",
-            "chatgpt": "konsole -e codex login",
-            "opencode_go": "konsole -e kodebar login opencode",
-        }
-        const command = commands[providerId]
+    function runAccountCommand(providerId, logout) {
+        const command = ProviderCards.accountCommand(providerId, logout)
         if (!command)
             return
         loginRunner.disconnectSource(command)
@@ -76,9 +71,7 @@ PlasmoidItem {
         engine: "executable"
         onNewData: function(sourceName) {
             loginRunner.disconnectSource(sourceName)
-            if (sourceName.startsWith("konsole -e ")) {
-                root.refreshUsage()
-            }
+            snapshotReader.refresh()
         }
     }
 
@@ -219,7 +212,8 @@ PlasmoidItem {
         providerOrder: Plasmoid.configuration.providerOrder
         onRefreshRequested: root.refreshUsage()
         onConfigureRequested: Plasmoid.internalAction("configure").trigger()
-        onLoginRequested: providerId => root.startGuidedLogin(providerId)
+        onLogoutRequested: providerId => root.runAccountCommand(providerId, true)
+        onLoginRequested: providerId => root.runAccountCommand(providerId, false)
     }
 
 }

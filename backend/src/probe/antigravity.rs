@@ -68,7 +68,8 @@ impl ReqwestAntigravityClient {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("antigravity/hub/2.9.1 linux/{arch}"))
+            // Older Hub versions can omit Gemini quota windows from the summary.
+            .user_agent(format!("antigravity/hub/2.24.0 linux/{arch}"))
             .build()
             .map(Self)
             .map_err(|_| ProbeError::Io("failed to build Antigravity HTTP client".into()))
@@ -112,6 +113,11 @@ impl AntigravityClient for ReqwestAntigravityClient {
             ])
             .send()
             .map_err(|_| ProbeError::Io("Antigravity token refresh request failed".into()))?;
+        if result.status().as_u16() == 401 {
+            return Err(ProbeError::Unsupported(
+                "Google rejected the configured Antigravity client. Check the client ID and secret.".into(),
+            ));
+        }
         if result.status().as_u16() == 400 {
             return Err(ProbeError::InvalidRefreshToken(
                 "Antigravity token refresh rejected; sign in with agy".into(),
@@ -133,33 +139,47 @@ impl AntigravityClient for ReqwestAntigravityClient {
     }
 }
 
+type KeyringItems = (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>);
+
+fn find_session(
+    mut search: impl FnMut(&str) -> Result<KeyringItems, ProbeError>,
+) -> Result<Option<Vec<OwnedObjectPath>>, ProbeError> {
+    // The unified client can be ineligible for the Hub quota API.
+    for username in ["antigravity", "antigravity-unified"] {
+        let (unlocked, locked) = search(username)?;
+        if !locked.is_empty() {
+            return Err(ProbeError::Io(
+                "Antigravity keyring is locked; unlock your desktop wallet".into(),
+            ));
+        }
+        if !unlocked.is_empty() {
+            return Ok(Some(unlocked));
+        }
+    }
+    Ok(None)
+}
+
 /// Read only unlocked items. Never prompt, unlock, or change the user's keyring.
 fn keyring_credentials() -> Result<Option<Value>, ProbeError> {
-    let connection = match zbus::blocking::Connection::session() {
-        Ok(connection) => connection,
-        Err(_) => return Ok(None),
-    };
+    let connection = zbus::blocking::Connection::session().map_err(|_| {
+        ProbeError::KeyringUnavailable("could not reach Antigravity keyring".into())
+    })?;
     let service = zbus::blocking::Proxy::new(
         &connection,
         "org.freedesktop.secrets",
         "/org/freedesktop/secrets",
         "org.freedesktop.Secret.Service",
     )
-    .map_err(|_| ProbeError::Io("could not access Antigravity keyring".into()))?;
-    let attrs = HashMap::from([("service", "gemini"), ("username", "antigravity")]);
-    let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-        match service.call("SearchItems", &(attrs,)) {
-            Ok(items) => items,
-            Err(_) => return Ok(None),
-        };
-    if !locked.is_empty() {
-        return Err(ProbeError::Io(
-            "Antigravity keyring is locked; unlock your desktop wallet".into(),
-        ));
-    }
-    if unlocked.is_empty() {
+    .map_err(|_| ProbeError::KeyringUnavailable("could not access Antigravity keyring".into()))?;
+    let Some(unlocked) = find_session(|username| {
+        let attrs = HashMap::from([("service", "gemini"), ("username", username)]);
+        service.call("SearchItems", &(attrs,)).map_err(|_| {
+            ProbeError::KeyringUnavailable("could not search Antigravity keyring".into())
+        })
+    })?
+    else {
         return Ok(None);
-    }
+    };
     if unlocked.len() != 1 {
         return Err(ProbeError::Io(
             "multiple Antigravity keyring sessions found; select an account in agy".into(),
@@ -209,13 +229,17 @@ fn file_credentials(home: &Path) -> Result<Value, ProbeError> {
 }
 
 pub fn run<C: AntigravityClient>(client: &C) -> Result<AntigravityPayload, ProbeError> {
-    let credentials = match keyring_credentials()? {
-        Some(credentials) => credentials,
-        None => {
+    let credentials = match keyring_credentials() {
+        Ok(Some(credentials)) => credentials,
+        result @ (Ok(None) | Err(ProbeError::KeyringUnavailable(_))) => {
             let home = std::env::var_os("HOME")
                 .ok_or_else(|| ProbeError::NoCredentials("HOME is not set".into()))?;
-            file_credentials(Path::new(&home))?
+            match (file_credentials(Path::new(&home)), result) {
+                (Err(ProbeError::NoCredentials(_)), Err(error)) => return Err(error),
+                (file, _) => file?,
+            }
         }
+        Err(error) => return Err(error),
     };
     probe(client, &credentials, configured_oauth_client)
 }
@@ -364,8 +388,8 @@ fn probe_with_token<C: AntigravityClient>(
                 })
             });
     if rejected_client {
-        return Err(ProbeError::InvalidCredentials(
-            "Antigravity OAuth client cannot read quota; sign in with agy".into(),
+        return Err(ProbeError::Unsupported(
+            "Google does not allow quota access with this Antigravity client.".into(),
         ));
     }
     let body = project
@@ -469,6 +493,23 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    #[test]
+    fn prefers_quota_compatible_session_and_supports_unified_wallets() {
+        for expected in ["antigravity", "antigravity-unified"] {
+            let items = find_session(|username| {
+                if username == expected {
+                    Ok((vec![OwnedObjectPath::try_from("/session").unwrap()], vec![]))
+                } else {
+                    assert_eq!(username, "antigravity");
+                    Ok((vec![], vec![]))
+                }
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(items[0].as_str(), "/session");
+        }
+    }
 
     fn test_oauth_client() -> Result<OAuthClient, ProbeError> {
         Ok(OAuthClient {
@@ -588,6 +629,19 @@ mod tests {
         assert_eq!(calls[1].1, "fresh-test");
         assert_eq!(calls[2].0, "retrieveUserQuotaSummary");
         assert_eq!(calls[2].2, json!({"project": "test-project"}));
+    }
+
+    #[test]
+    fn client_ineligibility_does_not_trigger_refresh_or_sign_in() {
+        let client = Mock {
+            replies: RefCell::new(VecDeque::from([Ok(json!({
+                "ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]
+            }))])),
+            calls: RefCell::new(vec![]),
+        };
+        let result = probe(&client, &json!({"access_token": "test"}), test_oauth_client);
+        assert!(matches!(result, Err(ProbeError::Unsupported(_))));
+        assert_eq!(client.calls.borrow().len(), 1);
     }
 
     #[test]

@@ -12,6 +12,7 @@ Item {
     signal refreshRequested
     signal configureRequested
     signal loginRequested(string providerId)
+    signal logoutRequested(string providerId)
 
     property var snapshot: null
     property string readerError: ""
@@ -137,6 +138,7 @@ Item {
                         card: modelData
                         currentTimeMs: root.currentTimeMs
                         rowsExpanded: root.expandedProviders[modelData.providerId] === true
+                        onLogoutRequested: providerId => root.logoutRequested(providerId)
                         onLoginRequested: providerId => root.loginRequested(providerId)
                         onRowsExpansionRequested: root.toggleProviderRows(modelData.providerId)
                     }

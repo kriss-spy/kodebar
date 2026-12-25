@@ -60,7 +60,46 @@ pub fn credential_path() -> Result<PathBuf, ProbeError> {
     Ok(root.join("kodebar/fish-audio.json"))
 }
 
+// Lock the directory because saving a rotated token replaces the credential inode.
+fn session_lock(path: &Path) -> Result<fs::File, ProbeError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ProbeError::Io("invalid Fish Audio path".into()))?;
+    let dir = fs::File::open(parent)
+        .map_err(|_| ProbeError::Io("cannot open Fish Audio configuration directory".into()))?;
+    dir.lock()
+        .map_err(|_| ProbeError::Io("cannot lock Fish Audio session".into()))?;
+    Ok(dir)
+}
+
+pub fn logout(path: &Path) -> Result<(), ProbeError> {
+    if !path
+        .try_exists()
+        .map_err(|_| ProbeError::Io("cannot inspect Fish Audio session".into()))?
+    {
+        return Ok(());
+    }
+    let _lock = session_lock(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ProbeError::Io(
+            "Could not remove Kodebar's Fish Audio session".into(),
+        )),
+    }
+}
+
 pub fn save_credentials(path: &Path, credentials: &Credentials) -> Result<(), ProbeError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ProbeError::Io("invalid Fish Audio path".into()))?;
+    fs::create_dir_all(parent)
+        .map_err(|_| ProbeError::Io("cannot create Fish Audio credential directory".into()))?;
+    let _lock = session_lock(path)?;
+    write_credentials(path, credentials)
+}
+
+fn write_credentials(path: &Path, credentials: &Credentials) -> Result<(), ProbeError> {
     use std::{
         io::Write,
         os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -68,8 +107,6 @@ pub fn save_credentials(path: &Path, credentials: &Credentials) -> Result<(), Pr
     let parent = path
         .parent()
         .ok_or_else(|| ProbeError::Io("invalid Fish Audio credential path".into()))?;
-    fs::create_dir_all(parent)
-        .map_err(|_| ProbeError::Io("cannot create Fish Audio credential directory".into()))?;
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
         .map_err(|_| ProbeError::Io("cannot protect Fish Audio credential directory".into()))?;
     let temporary = parent.join(format!(".fish-audio-{}.tmp", std::process::id()));
@@ -150,6 +187,18 @@ pub fn token_credentials(
     })
 }
 
+fn refresh_error(body: Value) -> ProbeError {
+    match body.get("error").and_then(Value::as_str) {
+        Some("invalid_grant") => ProbeError::InvalidRefreshToken(
+            "Fish Audio session is no longer valid. Run kodebar login fish-audio to reconnect.".into(),
+        ),
+        Some("invalid_client") => ProbeError::InvalidCredentials(
+            "Fish Audio rejected Kodebar's registration. Run kodebar login fish-audio to reconnect.".into(),
+        ),
+        _ => ProbeError::Io("Fish Audio rejected the refresh request (HTTP 400).".into()),
+    }
+}
+
 pub fn run() -> Result<FishAudioPayload, ProbeError> {
     use std::os::unix::fs::PermissionsExt;
     let path = credential_path()?;
@@ -165,6 +214,7 @@ pub fn run() -> Result<FishAudioPayload, ProbeError> {
             "Fish Audio credential file must have 0600 permissions".into(),
         ));
     }
+    let lock = session_lock(&path)?;
     let mut credentials: Credentials = serde_json::from_slice(
         &fs::read(&path)
             .map_err(|_| ProbeError::Io("cannot read Fish Audio credentials".into()))?,
@@ -181,6 +231,9 @@ pub fn run() -> Result<FishAudioPayload, ProbeError> {
             ])
             .send()
             .map_err(|_| ProbeError::Io("Fish Audio token refresh failed".into()))?;
+        if response.status().as_u16() == 400 {
+            return Err(refresh_error(response.json().unwrap_or_default()));
+        }
         let value = check_status(response)?
             .json()
             .map_err(|_| ProbeError::Parse("invalid Fish Audio token response".into()))?;
@@ -190,8 +243,9 @@ pub fn run() -> Result<FishAudioPayload, ProbeError> {
             credentials.refresh_token,
             credentials.team_id,
         )?;
-        save_credentials(&path, &credentials)?;
+        write_credentials(&path, &credentials)?;
     }
+    drop(lock);
     let payload = credits(&http, &credentials.access_token)?;
     if payload.team_id != credentials.team_id {
         return Err(ProbeError::Unsupported(
@@ -317,6 +371,58 @@ fn parse_credits(result: &Value) -> Result<FishAudioPayload, ProbeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_lock_survives_token_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fish-audio.json");
+        let credentials = token_credentials(
+            json!({"access_token":"a","refresh_token":"r","expires_in":3600}),
+            "client".into(),
+            String::new(),
+            "team".into(),
+        )
+        .unwrap();
+        save_credentials(&path, &credentials).unwrap();
+        let lock = session_lock(&path).unwrap();
+        write_credentials(&path, &credentials).unwrap();
+        let second = fs::File::open(dir.path()).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        logout(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn identifies_invalid_grants_without_exposing_server_messages() {
+        let error = refresh_error(json!({"error":"invalid_grant","error_description":"secret"}));
+        assert!(matches!(error, ProbeError::InvalidRefreshToken(_)));
+        assert!(error.user_message().contains("kodebar login fish-audio"));
+        assert!(!error.user_message().contains("secret"));
+        assert!(matches!(
+            refresh_error(json!({"error":"invalid_request"})),
+            ProbeError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn keeps_or_replaces_the_refresh_token_as_directed_by_fish() {
+        for rotated in [false, true] {
+            let mut response = json!({"access_token":"access","expires_in":3600});
+            if rotated {
+                response["refresh_token"] = json!("new");
+            }
+            let credentials =
+                token_credentials(response, "client".into(), "old".into(), "team".into()).unwrap();
+            assert_eq!(
+                credentials.refresh_token,
+                if rotated { "new" } else { "old" }
+            );
+            assert_eq!(credentials.team_id, "team");
+        }
+    }
     #[test]
     fn subscription_credits_are_separate_from_api_dollars() {
         let result = json!({"structuredContent":{"team_id":"team","team_name":"My Team","plan":"plus",
