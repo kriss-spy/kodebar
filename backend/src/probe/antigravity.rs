@@ -47,13 +47,13 @@ impl AntigravityPayload {
 }
 
 pub trait AntigravityClient {
-    fn refresh(
+    fn post(
         &self,
+        method: &str,
         token: &str,
-        client_id: &str,
-        client_secret: &str,
+        account_track: Option<&str>,
+        body: &Value,
     ) -> Result<Value, ProbeError>;
-    fn post(&self, method: &str, token: &str, body: &Value) -> Result<Value, ProbeError>;
 }
 
 pub struct ReqwestAntigravityClient(reqwest::blocking::Client);
@@ -96,56 +96,52 @@ fn response(response: reqwest::blocking::Response) -> Result<Value, ProbeError> 
 }
 
 impl AntigravityClient for ReqwestAntigravityClient {
-    fn refresh(
+    fn post(
         &self,
+        method: &str,
         token: &str,
-        client_id: &str,
-        client_secret: &str,
+        account_track: Option<&str>,
+        body: &Value,
     ) -> Result<Value, ProbeError> {
-        let result = self
+        let mut request = self
             .0
-            .post("https://oauth2.googleapis.com/token")
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", token),
-                ("client_id", client_id),
-                ("client_secret", client_secret),
-            ])
-            .send()
-            .map_err(|_| ProbeError::Io("Antigravity token refresh request failed".into()))?;
-        if result.status().as_u16() == 401 {
-            return Err(ProbeError::Unsupported(
-                "Google rejected the configured Antigravity client. Check the client ID and secret.".into(),
-            ));
+            .post(format!("{BASE}{method}"))
+            .bearer_auth(token)
+            .json(body);
+        if let Some(track) = account_track {
+            request = request.header("X-Aicode-Account-Track", track);
         }
-        if result.status().as_u16() == 400 {
-            return Err(ProbeError::InvalidRefreshToken(
-                "Antigravity token refresh rejected; sign in with agy".into(),
-            ));
-        }
-        response(result)
-    }
-
-    fn post(&self, method: &str, token: &str, body: &Value) -> Result<Value, ProbeError> {
         response(
-            super::transport::send_read(
-                self.0
-                    .post(format!("{BASE}{method}"))
-                    .bearer_auth(token)
-                    .json(body),
-            )
-            .map_err(|_| ProbeError::Io("Antigravity quota request failed".into()))?,
+            super::transport::send_read(request)
+                .map_err(|_| ProbeError::Io("Antigravity quota request failed".into()))?,
         )
     }
 }
 
 type KeyringItems = (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>);
 
+#[derive(Debug, Clone)]
+struct LoadedCredentials {
+    value: Value,
+    unified: bool,
+}
+
+impl LoadedCredentials {
+    fn is_unified(&self) -> bool {
+        self.unified
+            || self
+                .value
+                .get("unified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+}
+
 fn find_session(
     mut search: impl FnMut(&str) -> Result<KeyringItems, ProbeError>,
-) -> Result<Option<Vec<OwnedObjectPath>>, ProbeError> {
-    // The unified client can be ineligible for the Hub quota API.
-    for username in ["antigravity", "antigravity-unified"] {
+) -> Result<Option<(Vec<OwnedObjectPath>, bool)>, ProbeError> {
+    // Check legacy first, then unified; unified sessions require X-Aicode-Account-Track.
+    for (username, unified) in [("antigravity", false), ("antigravity-unified", true)] {
         let (unlocked, locked) = search(username)?;
         if !locked.is_empty() {
             return Err(ProbeError::Io(
@@ -153,14 +149,14 @@ fn find_session(
             ));
         }
         if !unlocked.is_empty() {
-            return Ok(Some(unlocked));
+            return Ok(Some((unlocked, unified)));
         }
     }
     Ok(None)
 }
 
 /// Read only unlocked items. Never prompt, unlock, or change the user's keyring.
-fn keyring_credentials() -> Result<Option<Value>, ProbeError> {
+fn keyring_credentials() -> Result<Option<LoadedCredentials>, ProbeError> {
     let connection = zbus::blocking::Connection::session().map_err(|_| {
         ProbeError::KeyringUnavailable("could not reach Antigravity keyring".into())
     })?;
@@ -171,7 +167,7 @@ fn keyring_credentials() -> Result<Option<Value>, ProbeError> {
         "org.freedesktop.Secret.Service",
     )
     .map_err(|_| ProbeError::KeyringUnavailable("could not access Antigravity keyring".into()))?;
-    let Some(unlocked) = find_session(|username| {
+    let Some((unlocked, unified)) = find_session(|username| {
         let attrs = HashMap::from([("service", "gemini"), ("username", username)]);
         service.call("SearchItems", &(attrs,)).map_err(|_| {
             ProbeError::KeyringUnavailable("could not search Antigravity keyring".into())
@@ -200,7 +196,7 @@ fn keyring_credentials() -> Result<Option<Value>, ProbeError> {
             .call("GetSecret", &(&session,))
             .map_err(|_| ProbeError::Io("could not read Antigravity keyring secret".into()))?;
         serde_json::from_slice(&bytes)
-            .map(Some)
+            .map(|value| Some(LoadedCredentials { value, unified }))
             .map_err(|_| ProbeError::Parse("invalid Antigravity keyring credentials".into()))
     })();
     if let Ok(proxy) = zbus::blocking::Proxy::new(
@@ -214,112 +210,97 @@ fn keyring_credentials() -> Result<Option<Value>, ProbeError> {
     result
 }
 
-fn file_credentials(home: &Path) -> Result<Value, ProbeError> {
-    let path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| ProbeError::Parse("invalid Antigravity CLI token file".into())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
-            ProbeError::NoCredentials("sign in with agy to configure Antigravity".into()),
-        ),
-        Err(_) => Err(ProbeError::Io(
-            "could not read Antigravity CLI token file".into(),
-        )),
+fn file_credentials(home: &Path) -> Result<LoadedCredentials, ProbeError> {
+    let dir = home.join(".gemini/antigravity-cli");
+    for (filename, unified) in [
+        ("antigravity-oauth-token", false),
+        ("antigravity-oauth-token-unified", true),
+    ] {
+        let path = dir.join(filename);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|_| ProbeError::Parse("invalid Antigravity CLI token file".into()))?;
+                return Ok(LoadedCredentials { value, unified });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(ProbeError::Io(
+                    "could not read Antigravity CLI token file".into(),
+                ));
+            }
+        }
     }
+    Err(ProbeError::NoCredentials(
+        "sign in with agy to configure Antigravity".into(),
+    ))
 }
 
-pub fn run<C: AntigravityClient>(client: &C) -> Result<AntigravityPayload, ProbeError> {
-    let credentials = match keyring_credentials() {
-        Ok(Some(credentials)) => credentials,
+const AGY_STRIP_ENV: &[&str] = &[
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "GEMINI_HOME",
+];
+
+fn load_credentials() -> Result<LoadedCredentials, ProbeError> {
+    match keyring_credentials() {
+        Ok(Some(credentials)) => Ok(credentials),
         result @ (Ok(None) | Err(ProbeError::KeyringUnavailable(_))) => {
             let home = std::env::var_os("HOME")
                 .ok_or_else(|| ProbeError::NoCredentials("HOME is not set".into()))?;
             match (file_credentials(Path::new(&home)), result) {
-                (Err(ProbeError::NoCredentials(_)), Err(error)) => return Err(error),
-                (file, _) => file?,
+                (Err(ProbeError::NoCredentials(_)), Err(error)) => Err(error),
+                (file, _) => file,
             }
         }
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn run<C: AntigravityClient>(client: &C) -> Result<AntigravityPayload, ProbeError> {
+    let Some(agy_bin) = super::cli::find_agy() else {
+        return Err(ProbeError::NoCredentials("agy CLI is not installed".into()));
     };
-    probe(client, &credentials, configured_oauth_client)
+    probe(client, load_credentials, || {
+        super::cli::run_refresh(
+            &agy_bin,
+            &["models"],
+            AGY_STRIP_ENV,
+            super::cli::CLI_REFRESH_TIMEOUT,
+        )
+    })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OAuthClient {
-    client_id: String,
-    client_secret: String,
-}
-
-impl OAuthClient {
-    fn validate(self) -> Result<Self, ProbeError> {
-        if self.client_id.trim().is_empty() || self.client_secret.trim().is_empty() {
-            return Err(ProbeError::Io(
-                "Antigravity OAuth client metadata is incomplete".into(),
-            ));
+fn account_track(credentials: &LoadedCredentials) -> Option<&str> {
+    if !credentials.is_unified() {
+        return None;
+    }
+    match credentials
+        .value
+        .get("auth_method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None | Some("consumer") => Some("consumer"),
+        Some("enterprise") | Some("business_licensed_enterprise") => {
+            Some("business_licensed_enterprise")
         }
-        Ok(self)
+        Some("paygo") | Some("business_agent_platform_paygo") => {
+            Some("business_agent_platform_paygo")
+        }
+        Some(other) => Some(other),
     }
 }
 
-fn read_oauth_client(path: &Path) -> Result<OAuthClient, ProbeError> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::metadata(path).map_err(|_| ProbeError::Io(
-        "configure Antigravity OAuth client metadata in ~/.config/kodebar/antigravity-oauth.json or set both ANTIGRAVITY_OAUTH_CLIENT_ID and ANTIGRAVITY_OAUTH_CLIENT_SECRET".into()
-    ))?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
-        return Err(ProbeError::Io(
-            "Antigravity OAuth client config must be a regular file with 0600 permissions".into(),
-        ));
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|_| ProbeError::Io("could not read Antigravity OAuth client config".into()))?;
-    let client: OAuthClient = serde_json::from_slice(&bytes)
-        .map_err(|_| ProbeError::Parse("invalid Antigravity OAuth client config".into()))?;
-    client.validate()
-}
-
-fn configured_oauth_client() -> Result<OAuthClient, ProbeError> {
-    match (
-        std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID"),
-        std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
-    ) {
-        (Ok(client_id), Ok(client_secret)) => OAuthClient {
-            client_id,
-            client_secret,
-        }
-        .validate(),
-        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
-            let directory = std::env::var_os("XDG_CONFIG_HOME")
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(std::path::PathBuf::from)
-                        .filter(|path| path.is_absolute())
-                        .map(|home| home.join(".config"))
-                })
-                .ok_or_else(|| {
-                    ProbeError::Io("cannot locate Antigravity OAuth client config".into())
-                })?;
-            read_oauth_client(&directory.join("kodebar/antigravity-oauth.json"))
-        }
-        _ => Err(ProbeError::Io(
-            "set both ANTIGRAVITY_OAUTH_CLIENT_ID and ANTIGRAVITY_OAUTH_CLIENT_SECRET".into(),
-        )),
-    }
-}
-
-fn probe<C: AntigravityClient>(
-    client: &C,
-    credentials: &Value,
-    oauth_client: impl Fn() -> Result<OAuthClient, ProbeError>,
-) -> Result<AntigravityPayload, ProbeError> {
-    let token = credentials.get("token").unwrap_or(credentials);
+fn extract_access_token(credentials: &LoadedCredentials) -> (Option<String>, bool) {
+    let token = credentials.value.get("token").unwrap_or(&credentials.value);
     let access = token
         .get("access_token")
         .and_then(Value::as_str)
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     let expiry = token
         .get("expiry")
         .and_then(Value::as_str)
@@ -327,36 +308,47 @@ fn probe<C: AntigravityClient>(
         .map(|v| v.timestamp_millis())
         .or_else(|| token.get("expiry_date").and_then(Value::as_i64));
     let expired = expiry.is_some_and(|ms| ms <= chrono::Utc::now().timestamp_millis() + 60_000);
-    let refresh = || -> Result<String, ProbeError> {
-        let refresh_token = token
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                ProbeError::InvalidCredentials(
-                    "Antigravity session expired; sign in with agy".into(),
-                )
-            })?;
-        let metadata = oauth_client()?;
-        let refreshed =
-            client.refresh(refresh_token, &metadata.client_id, &metadata.client_secret)?;
-        refreshed
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                ProbeError::Parse("Antigravity refresh response has no access token".into())
-            })
-    };
-    let refreshed = expired || access.is_none();
+    (access, expired)
+}
+
+fn probe<C: AntigravityClient>(
+    client: &C,
+    mut load: impl FnMut() -> Result<LoadedCredentials, ProbeError>,
+    mut refresh_cli: impl FnMut() -> Result<(), ProbeError>,
+) -> Result<AntigravityPayload, ProbeError> {
+    let mut credentials = load()?;
+    let (mut access, mut expired) = extract_access_token(&credentials);
+    let mut refreshed = false;
+    if access.is_none() || expired {
+        refresh_cli()?;
+        refreshed = true;
+        credentials = load()?;
+        (access, expired) = extract_access_token(&credentials);
+    }
     let access = match access {
-        Some(access) if !expired => access.to_owned(),
-        _ => refresh()?,
+        Some(token) if !expired => token,
+        _ => {
+            return Err(ProbeError::InvalidCredentials(
+                "Antigravity session expired; sign in with agy".into(),
+            ));
+        }
     };
-    match probe_with_token(client, &access) {
+    let track = account_track(&credentials);
+    match probe_with_token(client, &access, track) {
         Err(ProbeError::InvalidCredentials(_)) if !refreshed => {
-            probe_with_token(client, &refresh()?)
+            refresh_cli()?;
+            let credentials = load()?;
+            let (access, expired) = extract_access_token(&credentials);
+            let access = match access {
+                Some(token) if !expired => token,
+                _ => {
+                    return Err(ProbeError::InvalidCredentials(
+                        "Antigravity session expired; sign in with agy".into(),
+                    ));
+                }
+            };
+            let track = account_track(&credentials);
+            probe_with_token(client, &access, track)
         }
         result => result,
     }
@@ -365,10 +357,12 @@ fn probe<C: AntigravityClient>(
 fn probe_with_token<C: AntigravityClient>(
     client: &C,
     access: &str,
+    account_track: Option<&str>,
 ) -> Result<AntigravityPayload, ProbeError> {
     let setup = client.post(
         "loadCodeAssist",
         access,
+        account_track,
         &json!({"metadata": {
             "ideType": "ANTIGRAVITY", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"
         }}),
@@ -395,7 +389,7 @@ fn probe_with_token<C: AntigravityClient>(
     let body = project
         .map(|p| json!({"project": p}))
         .unwrap_or_else(|| json!({}));
-    let summary = client.post("retrieveUserQuotaSummary", access, &body)?;
+    let summary = client.post("retrieveUserQuotaSummary", access, account_track, &body)?;
     parse_summary(&summary)
 }
 
@@ -496,8 +490,9 @@ mod tests {
 
     #[test]
     fn prefers_quota_compatible_session_and_supports_unified_wallets() {
-        for expected in ["antigravity", "antigravity-unified"] {
-            let items = find_session(|username| {
+        for (expected, expected_unified) in [("antigravity", false), ("antigravity-unified", true)]
+        {
+            let (items, unified) = find_session(|username| {
                 if username == expected {
                     Ok((vec![OwnedObjectPath::try_from("/session").unwrap()], vec![]))
                 } else {
@@ -508,37 +503,8 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(items[0].as_str(), "/session");
+            assert_eq!(unified, expected_unified);
         }
-    }
-
-    fn test_oauth_client() -> Result<OAuthClient, ProbeError> {
-        Ok(OAuthClient {
-            client_id: "test-client".into(),
-            client_secret: "test-secret".into(),
-        })
-    }
-
-    #[test]
-    fn oauth_client_config_requires_private_complete_metadata() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth.json");
-        assert!(read_oauth_client(&path).is_err());
-        std::fs::write(
-            &path,
-            r#"{"clientId":"test-client","clientSecret":"test-secret"}"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_oauth_client(&path).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let metadata = read_oauth_client(&path).unwrap();
-        assert_eq!(metadata.client_id, "test-client");
-        assert_eq!(metadata.client_secret, "test-secret");
-        std::fs::write(&path, r#"{"clientId":"test-client","clientSecret":""}"#).unwrap();
-        assert!(read_oauth_client(&path).is_err());
-        std::fs::write(&path, "invalid").unwrap();
-        assert!(read_oauth_client(&path).is_err());
     }
 
     fn summary() -> Value {
@@ -586,23 +552,32 @@ mod tests {
         }
     }
 
+    struct MockCall {
+        method: String,
+        credential: String,
+        track: Option<String>,
+        body: Value,
+    }
+
     struct Mock {
         replies: RefCell<VecDeque<Result<Value, ProbeError>>>,
-        calls: RefCell<Vec<(String, String, Value)>>,
+        calls: RefCell<Vec<MockCall>>,
     }
 
     impl AntigravityClient for Mock {
-        fn refresh(&self, token: &str, _: &str, _: &str) -> Result<Value, ProbeError> {
-            assert_eq!(token, "refresh-test");
-            self.calls
-                .borrow_mut()
-                .push(("refresh".into(), "".into(), json!({})));
-            Ok(json!({"access_token": "fresh-test"}))
-        }
-        fn post(&self, method: &str, token: &str, body: &Value) -> Result<Value, ProbeError> {
-            self.calls
-                .borrow_mut()
-                .push((method.into(), token.into(), body.clone()));
+        fn post(
+            &self,
+            method: &str,
+            token: &str,
+            account_track: Option<&str>,
+            body: &Value,
+        ) -> Result<Value, ProbeError> {
+            self.calls.borrow_mut().push(MockCall {
+                method: method.into(),
+                credential: token.into(),
+                track: account_track.map(str::to_owned),
+                body: body.clone(),
+            });
             self.replies
                 .borrow_mut()
                 .pop_front()
@@ -611,10 +586,18 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_expired_go_token_without_mutating_shared_credentials() {
-        let creds = json!({"token": {"access_token": "expired-test", "refresh_token": "refresh-test",
-            "expiry": "2020-01-01T00:00:00Z"}});
-        let before = creds.clone();
+    fn refreshes_expired_session_via_cli_and_reloads_credentials() {
+        let mut loads = VecDeque::from([
+            LoadedCredentials {
+                value: json!({"token": {"access_token": "expired-test", "expiry": "2020-01-01T00:00:00Z"}}),
+                unified: false,
+            },
+            LoadedCredentials {
+                value: json!({"token": {"access_token": "fresh-test", "expiry": "2099-01-01T00:00:00Z"}}),
+                unified: false,
+            },
+        ]);
+        let mut refreshes = 0;
         let client = Mock {
             replies: RefCell::new(VecDeque::from([
                 Ok(json!({"cloudaicompanionProject": {"id": "test-project"}})),
@@ -622,13 +605,70 @@ mod tests {
             ])),
             calls: RefCell::new(vec![]),
         };
-        probe(&client, &creds, test_oauth_client).unwrap();
-        assert_eq!(creds, before);
+        probe(
+            &client,
+            || Ok(loads.pop_front().unwrap()),
+            || {
+                refreshes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(refreshes, 1);
         let calls = client.calls.borrow();
-        assert_eq!(calls[0].0, "refresh");
-        assert_eq!(calls[1].1, "fresh-test");
-        assert_eq!(calls[2].0, "retrieveUserQuotaSummary");
-        assert_eq!(calls[2].2, json!({"project": "test-project"}));
+        assert_eq!(calls[0].method, "loadCodeAssist");
+        assert_eq!(calls[0].credential, "fresh-test");
+        assert_eq!(calls[0].track, None);
+        assert_eq!(calls[1].method, "retrieveUserQuotaSummary");
+        assert_eq!(calls[1].track, None);
+        assert_eq!(calls[1].body, json!({"project": "test-project"}));
+    }
+
+    #[test]
+    fn unified_session_refreshes_via_cli_and_sends_account_track_header() {
+        let mut loads = VecDeque::from([
+            LoadedCredentials {
+                value: json!({
+                    "token": {"access_token": "expired-test", "expiry": "2020-01-01T00:00:00Z"},
+                    "auth_method": "consumer",
+                    "unified": true
+                }),
+                unified: true,
+            },
+            LoadedCredentials {
+                value: json!({
+                    "token": {"access_token": "fresh-unified", "expiry": "2099-01-01T00:00:00Z"},
+                    "auth_method": "consumer",
+                    "unified": true
+                }),
+                unified: true,
+            },
+        ]);
+        let mut refreshes = 0;
+        let client = Mock {
+            replies: RefCell::new(VecDeque::from([
+                Ok(json!({"cloudaicompanionProject": "aicode-consumers"})),
+                Ok(summary()),
+            ])),
+            calls: RefCell::new(vec![]),
+        };
+        probe(
+            &client,
+            || Ok(loads.pop_front().unwrap()),
+            || {
+                refreshes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(refreshes, 1);
+        let calls = client.calls.borrow();
+        assert_eq!(calls[0].method, "loadCodeAssist");
+        assert_eq!(calls[0].credential, "fresh-unified");
+        assert_eq!(calls[0].track.as_deref(), Some("consumer"));
+        assert_eq!(calls[1].method, "retrieveUserQuotaSummary");
+        assert_eq!(calls[1].track.as_deref(), Some("consumer"));
+        assert_eq!(calls[1].body, json!({"project": "aicode-consumers"}));
     }
 
     #[test]
@@ -639,13 +679,27 @@ mod tests {
             }))])),
             calls: RefCell::new(vec![]),
         };
-        let result = probe(&client, &json!({"access_token": "test"}), test_oauth_client);
+        let mut refreshes = 0;
+        let result = probe(
+            &client,
+            || {
+                Ok(LoadedCredentials {
+                    value: json!({"access_token": "test"}),
+                    unified: false,
+                })
+            },
+            || {
+                refreshes += 1;
+                Ok(())
+            },
+        );
         assert!(matches!(result, Err(ProbeError::Unsupported(_))));
+        assert_eq!(refreshes, 0);
         assert_eq!(client.calls.borrow().len(), 1);
     }
 
     #[test]
-    fn retries_rejected_access_token_once_and_propagates_rate_limit() {
+    fn retries_rejected_access_token_once_via_cli_and_propagates_rate_limit() {
         let client = Mock {
             replies: RefCell::new(VecDeque::from([
                 Err(ProbeError::InvalidCredentials("expired".into())),
@@ -654,23 +708,22 @@ mod tests {
             ])),
             calls: RefCell::new(vec![]),
         };
+        let mut refreshes = 0;
         let result = probe(
             &client,
-            &json!({"token": {
-                "access_token": "test", "refresh_token": "refresh-test"
-            }}),
-            test_oauth_client,
+            || {
+                Ok(LoadedCredentials {
+                    value: json!({"token": {"access_token": "test"}}),
+                    unified: false,
+                })
+            },
+            || {
+                refreshes += 1;
+                Ok(())
+            },
         );
         assert!(matches!(result, Err(ProbeError::RateLimited)));
-        assert_eq!(
-            client
-                .calls
-                .borrow()
-                .iter()
-                .filter(|call| call.0 == "refresh")
-                .count(),
-            1
-        );
+        assert_eq!(refreshes, 1);
     }
 
     #[test]
@@ -689,9 +742,25 @@ mod tests {
             Err(ProbeError::Parse(_))
         ));
         std::fs::write(&file, r#"{"token":{"access_token":"test"}}"#).unwrap();
-        assert_eq!(
-            file_credentials(dir.path()).unwrap()["token"]["access_token"],
-            "test"
-        );
+        let loaded = file_credentials(dir.path()).unwrap();
+        assert_eq!(loaded.value["token"]["access_token"], "test");
+        assert!(!loaded.is_unified());
+    }
+
+    #[test]
+    fn reads_unified_cli_token_file_when_legacy_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("antigravity-oauth-token-unified");
+        std::fs::write(
+            &file,
+            r#"{"token":{"access_token":"unified-test"},"auth_method":"consumer","unified":true}"#,
+        )
+        .unwrap();
+        let creds = file_credentials(dir.path()).unwrap();
+        assert_eq!(creds.value["token"]["access_token"], "unified-test");
+        assert!(creds.is_unified());
+        assert_eq!(account_track(&creds), Some("consumer"));
     }
 }

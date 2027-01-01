@@ -128,7 +128,12 @@ struct Credentials {
     expires_at: Option<String>,
 }
 
-fn read_token(path: &std::path::Path) -> Result<String, ProbeError> {
+struct TokenState {
+    token: String,
+    expired: bool,
+}
+
+fn read_token_state(path: &std::path::Path) -> Result<TokenState, ProbeError> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -159,39 +164,97 @@ fn read_token(path: &std::path::Path) -> Result<String, ProbeError> {
             "Grok access token is empty; run grok login".into(),
         ));
     }
-    if let Some(expiry) = credentials.expires_at {
-        let expiry = DateTime::parse_from_rfc3339(&expiry)
-            .map_err(|_| ProbeError::Parse("invalid Grok token expiry".into()))?;
-        if expiry <= chrono::Utc::now() {
+    let expired = match credentials.expires_at {
+        Some(expiry) => {
+            let expiry = DateTime::parse_from_rfc3339(&expiry)
+                .map_err(|_| ProbeError::Parse("invalid Grok token expiry".into()))?;
+            expiry <= chrono::Utc::now() + chrono::Duration::seconds(60)
+        }
+        None => false,
+    };
+    Ok(TokenState {
+        token: credentials.key,
+        expired,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct BillingResponse {
+    status: u16,
+    body: String,
+}
+
+trait XPremiumClient {
+    fn get_billing(&self, token: &str) -> Result<BillingResponse, ProbeError>;
+}
+
+struct ReqwestXPremiumClient(reqwest::blocking::Client);
+
+impl ReqwestXPremiumClient {
+    fn new() -> Result<Self, ProbeError> {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(Self)
+            .map_err(|_| ProbeError::Io("cannot create X Premium client".into()))
+    }
+}
+
+impl XPremiumClient for ReqwestXPremiumClient {
+    fn get_billing(&self, token: &str) -> Result<BillingResponse, ProbeError> {
+        let response = super::transport::send_read(
+            self.0
+                .get(USAGE_URL)
+                .bearer_auth(token)
+                .header("x-xai-token-auth", "xai-grok-cli")
+                .header(reqwest::header::ACCEPT, "application/json"),
+        )
+        .map_err(|_| ProbeError::Io("X Premium billing request failed".into()))?;
+        let status = response.status().as_u16();
+        let body = if status == 200 {
+            response
+                .text()
+                .map_err(|_| ProbeError::Parse("cannot read X Premium billing response".into()))?
+        } else {
+            String::new()
+        };
+        Ok(BillingResponse { status, body })
+    }
+}
+
+fn probe_with_refresh<C: XPremiumClient>(
+    client: &C,
+    path: &std::path::Path,
+    mut refresh_cli: impl FnMut() -> Result<(), ProbeError>,
+) -> Result<XPremiumPayload, ProbeError> {
+    let mut state = read_token_state(path)?;
+    let mut refreshed = false;
+    if state.expired {
+        refresh_cli()?;
+        refreshed = true;
+        state = read_token_state(path)?;
+        if state.expired {
             return Err(ProbeError::InvalidCredentials(
                 "Grok access token expired; run grok login".into(),
             ));
         }
     }
-    Ok(credentials.key)
-}
-
-pub fn run() -> Result<XPremiumPayload, ProbeError> {
-    let token = read_token(&auth_path()?)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| ProbeError::Io("cannot create X Premium client".into()))?;
-    let response = super::transport::send_read(
-        client
-            .get(USAGE_URL)
-            .bearer_auth(token)
-            .header("x-xai-token-auth", "xai-grok-cli")
-            .header(reqwest::header::ACCEPT, "application/json"),
-    )
-    .map_err(|_| ProbeError::Io("X Premium billing request failed".into()))?;
-    match response.status().as_u16() {
-        200 => parse_usage(
-            &response
-                .text()
-                .map_err(|_| ProbeError::Parse("cannot read X Premium billing response".into()))?,
-        ),
+    let response = client.get_billing(&state.token)?;
+    let response = if response.status == 401 && !refreshed {
+        refresh_cli()?;
+        let fresh = read_token_state(path)?;
+        if fresh.expired {
+            return Err(ProbeError::InvalidCredentials(
+                "Grok access token expired; run grok login".into(),
+            ));
+        }
+        client.get_billing(&fresh.token)?
+    } else {
+        response
+    };
+    match response.status {
+        200 => parse_usage(&response.body),
         401 => Err(ProbeError::InvalidCredentials(
             "Grok login was rejected; run grok login".into(),
         )),
@@ -206,10 +269,51 @@ pub fn run() -> Result<XPremiumPayload, ProbeError> {
     }
 }
 
+pub fn run() -> Result<XPremiumPayload, ProbeError> {
+    let Some(grok_bin) = super::cli::find_grok() else {
+        return Err(ProbeError::NoCredentials(
+            "grok CLI is not installed".into(),
+        ));
+    };
+    let client = ReqwestXPremiumClient::new()?;
+    let path = auth_path()?;
+    probe_with_refresh(&client, &path, || {
+        super::cli::run_refresh(&grok_bin, &["models"], &[], super::cli::CLI_REFRESH_TIMEOUT)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     const FIXTURE: &str = r#"{"config":{"creditUsagePercent":6.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-24T12:48:28.973+00:00","end":"2026-12-01T12:48:28.973+00:00"},"productUsage":[{"product":"GrokBot","usagePercent":5},{"product":"GrokChat","usagePercent":1}]}}"#;
+
+    struct MockClient {
+        replies: RefCell<VecDeque<BillingResponse>>,
+        tokens: RefCell<Vec<String>>,
+    }
+
+    impl XPremiumClient for MockClient {
+        fn get_billing(&self, token: &str) -> Result<BillingResponse, ProbeError> {
+            self.tokens.borrow_mut().push(token.into());
+            Ok(self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected billing request"))
+        }
+    }
+
+    fn write_auth(path: &std::path::Path, token: &str, expires_at: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let contents = format!(
+            r#"{{"https://auth.x.ai::test":{{"key":"{token}","expires_at":"{expires_at}"}}}}"#
+        );
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     #[test]
     fn reads_published_shared_quota_and_product_shares() {
         let payload = parse_usage(FIXTURE).unwrap();
@@ -242,9 +346,68 @@ mod tests {
         let contents = r#"{"https://auth.x.ai::test":{"key":"test-token","expires_at":"2099-01-01T00:00:00Z"}}"#;
         std::fs::write(&path, contents).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(read_token(&path).unwrap(), "test-token");
+        let state = read_token_state(&path).unwrap();
+        assert_eq!(state.token, "test-token");
+        assert!(!state.expired);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_token(&path).is_err());
+        assert!(read_token_state(&path).is_err());
+    }
+
+    #[test]
+    fn refreshes_expired_token_via_cli_and_re_reads_auth_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "expired-token", "2020-01-01T00:00:00Z");
+        let client = MockClient {
+            replies: RefCell::new(VecDeque::from([BillingResponse {
+                status: 200,
+                body: FIXTURE.into(),
+            }])),
+            tokens: RefCell::new(vec![]),
+        };
+        let mut refreshes = 0;
+        let payload = probe_with_refresh(&client, &path, || {
+            refreshes += 1;
+            write_auth(&path, "fresh-token", "2099-01-01T00:00:00Z");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refreshes, 1);
+        assert_eq!(client.tokens.borrow().as_slice(), ["fresh-token"]);
+        assert_eq!(payload.windows["weekly"].usage_percent, 6.0);
+    }
+
+    #[test]
+    fn retries_401_once_after_cli_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        write_auth(&path, "stale-token", "2099-01-01T00:00:00Z");
+        let client = MockClient {
+            replies: RefCell::new(VecDeque::from([
+                BillingResponse {
+                    status: 401,
+                    body: String::new(),
+                },
+                BillingResponse {
+                    status: 200,
+                    body: FIXTURE.into(),
+                },
+            ])),
+            tokens: RefCell::new(vec![]),
+        };
+        let mut refreshes = 0;
+        let payload = probe_with_refresh(&client, &path, || {
+            refreshes += 1;
+            write_auth(&path, "fresh-token", "2099-01-01T00:00:00Z");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refreshes, 1);
+        assert_eq!(
+            client.tokens.borrow().as_slice(),
+            ["stale-token", "fresh-token"]
+        );
+        assert_eq!(payload.windows["weekly"].usage_percent, 6.0);
     }
 }

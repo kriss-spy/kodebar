@@ -14,8 +14,8 @@ for command_name in appstreamcli jq kpackagetool6 unzip zip; do
 done
 
 version="$(jq -er '.KPlugin.Version' "$package_root/metadata.json")"
-if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "kodebar: KPlugin.Version must use MAJOR.MINOR.PATCH" >&2
+if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "kodebar: KPlugin.Version must use MAJOR.MINOR.PATCH[-PRERELEASE]" >&2
     exit 1
 fi
 mkdir -p "$output_directory"

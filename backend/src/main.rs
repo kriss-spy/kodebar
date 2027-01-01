@@ -505,9 +505,8 @@ where
             prior.remove("chatgpt"),
             ProviderPayload::ChatGpt(ChatGptPayload::empty()),
             move || match chatgpt_auth_path {
-                Ok(path) => {
-                    chatgpt::run(chatgpt_client.as_ref(), &path).map(ProviderPayload::ChatGpt)
-                }
+                Ok(path) => chatgpt::run_installed(chatgpt_client.as_ref(), &path)
+                    .map(ProviderPayload::ChatGpt),
                 Err(error) => Err(error),
             },
         ),
@@ -516,9 +515,8 @@ where
             prior.remove("opencode_go"),
             ProviderPayload::OpenCodeGo(OpenCodeGoPayload::empty()),
             move || match opencode_auth_path {
-                Ok(path) => {
-                    opencode_go::run(go_client.as_ref(), &path).map(ProviderPayload::OpenCodeGo)
-                }
+                Ok(path) => opencode_go::run_installed(go_client.as_ref(), &path)
+                    .map(ProviderPayload::OpenCodeGo),
                 Err(error) => Err(error),
             },
         ),

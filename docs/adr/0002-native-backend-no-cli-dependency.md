@@ -7,10 +7,14 @@ Interactive setup commands are a narrow exception.
 The backend calls the MCP server directly over HTTP, without an MCP client subprocess.
 `kodebar login opencode` opens `https://opencode.ai/auth` through the desktop URL handler.
 It accepts an API key through a hidden terminal prompt.
-Neither command invokes an upstream provider CLI.
-Normal Probes remain subprocess-free.
 X Premium reads the Grok CLI OIDC Credential File and calls its billing API directly.
-`kodebar login x-premium` verifies that session without starting the Grok CLI.
+`kodebar login x-premium` verifies that session without starting an interactive Grok login.
+
+CLI-backed Providers (`antigravity` via `agy`, `x_premium` via `grok`, `chatgpt` via `codex`, and `opencode_go` via `opencode`) also have a narrow token-refresh exception:
+- Normal Probes remain direct HTTP calls against each CLI's existing Credential File (strictly read-only in Kodebar) whenever the access token is valid.
+- If a Provider's CLI binary is not installed, Kodebar skips probing that Provider (`NoCredentials`) rather than requiring separate Kodebar credentials.
+- When an access token is expired or rejected with HTTP 401, Kodebar invokes the installed CLI non-interactively with a bounded timeout (`agy models`, `grok models`, `codex debug models`) so that CLI refreshes its own credentials using its native OAuth client and lock protocol (`auth.json.lock` / `auth.json.commit.lock`, Secret Service, etc.), then re-reads the refreshed token and retries the HTTP Probe once.
+- Fish Audio remains self-contained (dedicated OAuth session in `~/.config/kodebar/fish-audio.json`) because it has no upstream CLI.
 
 The Plasma 6 frontend has a second, read-only compatibility exception. A pure-QML
 Plasmoid has no general local-file content API, while QML XHR blocks `file:` reads

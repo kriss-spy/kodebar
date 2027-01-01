@@ -92,6 +92,20 @@ impl OpenCodeGoPayload {
     }
 }
 
+pub fn run_installed<C: OpenCodeGoClient>(
+    client: &C,
+    auth_path: &Path,
+) -> Result<OpenCodeGoPayload, ProbeError> {
+    let api_key_override = std::env::var("OPENCODE_API_KEY").ok();
+    if api_key_override.is_none() && super::cli::find_opencode().is_none() {
+        return Err(ProbeError::NoCredentials(
+            "opencode CLI is not installed".into(),
+        ));
+    }
+    run_at(client, auth_path, Utc::now(), api_key_override)
+}
+
+#[cfg(test)]
 pub fn run<C: OpenCodeGoClient>(
     client: &C,
     auth_path: &Path,

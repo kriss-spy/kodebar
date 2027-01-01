@@ -1,6 +1,6 @@
 # Backend
 
-A native Linux service (Rust) that probes AI provider quota/cost APIs directly, reading on-disk credentials that OpenCode and Gemini CLI / Antigravity already write. Probes have no upstream CLI or subprocess dependency. The interactive login command may ask the desktop URL handler to open a browser.
+A native Linux service (Rust) that probes AI provider quota/cost APIs directly, reading on-disk credentials that OpenCode, Codex, Grok, and Antigravity CLIs already manage. Normal Probes are direct HTTP reads; if a CLI-backed Provider's CLI is not installed, Kodebar skips probing it, and when a CLI-managed access token expires (or returns 401), Kodebar invokes that CLI once non-interactively (`agy models`, `grok models`, `codex debug models`) so the CLI refreshes its own credentials safely. The interactive login command may ask the desktop URL handler to open a browser.
 
 ## Language
 
@@ -25,7 +25,7 @@ A time-bounded usage limit for a Provider. Antigravity has per-model windows wit
 _Avoid_: limit, period, tier
 
 **Credential File**:
-A file on disk containing authentication tokens that a Probe reads. Antigravity: the unlocked Linux Secret Service `gemini` / `antigravity` session, falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`. Shared credentials remain read-only; refreshed access tokens stay in memory. OpenCode Go: `~/.local/share/opencode/auth.json` (API key). ChatGPT: read-only `~/.codex/auth.json` file session (0600; never refreshed or written by Kodebar). Optional OpenCode Zen dashboard: `~/.config/kodebar/opencode-go.json` (workspace ID + auth cookie, 0600 perms).
+A file on disk containing authentication tokens that a Probe reads. Antigravity: the unlocked Linux Secret Service `gemini` / `antigravity` or `antigravity-unified` session, falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token` or `antigravity-oauth-token-unified`. Shared credentials remain read-only; refreshed access tokens stay in memory. OpenCode Go: `~/.local/share/opencode/auth.json` (API key). ChatGPT: read-only `~/.codex/auth.json` file session (0600; never refreshed or written by Kodebar). Optional OpenCode Zen dashboard: `~/.config/kodebar/opencode-go.json` (workspace ID + auth cookie, 0600 perms).
 _Avoid_: auth file, token file
 
 **Token Refresh**:

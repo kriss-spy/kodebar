@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -193,12 +194,82 @@ fn default_auth_path_with_home(home: Option<String>) -> Result<PathBuf, ProbeErr
     ))
 }
 
+fn jwt_expired(token: &str, now_secs: i64) -> bool {
+    let mut parts = token.split('.');
+    let (_, Some(payload), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    claims
+        .get("exp")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|exp| exp <= now_secs + 60)
+}
+
+pub fn run_installed<C: ChatGptClient>(
+    client: &C,
+    auth_path: &Path,
+) -> Result<ChatGptPayload, ProbeError> {
+    let Some(codex_bin) = super::cli::find_codex() else {
+        return Err(ProbeError::NoCredentials(
+            "codex CLI is not installed".into(),
+        ));
+    };
+    run_with_refresh(client, auth_path, || {
+        super::cli::run_refresh(
+            &codex_bin,
+            &["debug", "models"],
+            &[],
+            super::cli::CLI_REFRESH_TIMEOUT,
+        )
+    })
+}
+
+fn run_with_refresh<C: ChatGptClient>(
+    client: &C,
+    auth_path: &Path,
+    mut refresh_cli: impl FnMut() -> Result<(), ProbeError>,
+) -> Result<ChatGptPayload, ProbeError> {
+    let mut credentials = ChatGptCredentials::load(auth_path)?;
+    let mut refreshed = false;
+    if jwt_expired(credentials.access_token.expose(), Utc::now().timestamp()) {
+        refresh_cli()?;
+        refreshed = true;
+        credentials = ChatGptCredentials::load(auth_path)?;
+    }
+    let mut response = client.get_usage(
+        credentials.access_token.expose(),
+        credentials.account_id.expose(),
+    )?;
+    if response.status == 401 && !refreshed {
+        refresh_cli()?;
+        credentials = ChatGptCredentials::load(auth_path)?;
+        response = client.get_usage(
+            credentials.access_token.expose(),
+            credentials.account_id.expose(),
+        )?;
+    }
+    parse_response(response)
+}
+
+#[cfg(test)]
 pub fn run<C: ChatGptClient>(client: &C, auth_path: &Path) -> Result<ChatGptPayload, ProbeError> {
     let credentials = ChatGptCredentials::load(auth_path)?;
     let response = client.get_usage(
         credentials.access_token.expose(),
         credentials.account_id.expose(),
     )?;
+    parse_response(response)
+}
+
+fn parse_response(response: ChatGptUsageResponse) -> Result<ChatGptPayload, ProbeError> {
     match response.status {
         200 => parse_usage(&response.body),
         401 => Err(ProbeError::InvalidCredentials(
@@ -546,5 +617,105 @@ mod tests {
         assert!(!debug.contains("access-secret"));
         assert!(!debug.contains("account-secret"));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    fn make_jwt(exp: i64) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        format!("{header}.{payload}.sig")
+    }
+
+    fn write_chatgpt_auth(path: &Path, access_token: &str) {
+        std::fs::write(
+            path,
+            json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": access_token,
+                    "account_id": "account-secret",
+                    "id_token": "unused",
+                    "refresh_token": "unused"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn refreshes_expired_jwt_and_retries_401_via_cli() {
+        use std::collections::VecDeque;
+        struct QueueClient {
+            replies: Mutex<VecDeque<ChatGptUsageResponse>>,
+            seen: Mutex<Vec<String>>,
+        }
+        impl ChatGptClient for QueueClient {
+            fn get_usage(
+                &self,
+                access_token: &str,
+                _account_id: &str,
+            ) -> Result<ChatGptUsageResponse, ProbeError> {
+                self.seen.lock().unwrap().push(access_token.into());
+                Ok(self.replies.lock().unwrap().pop_front().unwrap())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        let expired = make_jwt(1000);
+        let fresh = make_jwt(4_000_000_000);
+        write_chatgpt_auth(&path, &expired);
+
+        let ok_body = json!({"plan_type": "plus", "rate_limit": null}).to_string();
+        let client = QueueClient {
+            replies: Mutex::new(VecDeque::from([ChatGptUsageResponse {
+                status: 200,
+                body: ok_body.clone(),
+            }])),
+            seen: Mutex::new(vec![]),
+        };
+        let mut refreshes = 0;
+        run_with_refresh(&client, &path, || {
+            refreshes += 1;
+            write_chatgpt_auth(&path, &fresh);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refreshes, 1);
+        assert_eq!(client.seen.lock().unwrap().as_slice(), [fresh.as_str()]);
+
+        // Also verify 401 retry when token is not locally expired.
+        let client2 = QueueClient {
+            replies: Mutex::new(VecDeque::from([
+                ChatGptUsageResponse {
+                    status: 401,
+                    body: String::new(),
+                },
+                ChatGptUsageResponse {
+                    status: 200,
+                    body: ok_body,
+                },
+            ])),
+            seen: Mutex::new(vec![]),
+        };
+        let mut refreshes2 = 0;
+        let fresh2 = make_jwt(4_000_000_100);
+        run_with_refresh(&client2, &path, || {
+            refreshes2 += 1;
+            write_chatgpt_auth(&path, &fresh2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(refreshes2, 1);
+        assert_eq!(
+            client2.seen.lock().unwrap().as_slice(),
+            [fresh.as_str(), fresh2.as_str()]
+        );
     }
 }

@@ -21,16 +21,22 @@ Use **Sign in with agy** on the Antigravity card or run `agy login`.
 Check the session with `agy login --status`. The **Log out** button asks for
 confirmation before running `agy logout`, which signs out the CLI too.
 
-Kodebar searches Linux Secret Service under `service=gemini`. It checks
-`username=antigravity` first, then `username=antigravity-unified`.
-Google can deny Hub quota access to the unified client even when `agy` works.
-If no item exists, it reads
-`~/.gemini/antigravity-cli/antigravity-oauth-token`.
+Kodebar requires the `agy` CLI to be installed; if `agy` is missing, Kodebar
+skips probing Antigravity. When installed, Kodebar searches Linux Secret Service
+under `service=gemini`. It checks `username=antigravity` first, then
+`username=antigravity-unified`. For unified sessions, Kodebar sends the matching
+`X-Aicode-Account-Track` header (`consumer` by default). If no keyring item
+exists, it reads `~/.gemini/antigravity-cli/antigravity-oauth-token`, falling
+back to `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`.
 
 If your desktop wallet is locked, unlock it before refreshing Kodebar.
-Kodebar does not show wallet prompts or change shared credentials. Expired
-access tokens refresh in memory. If Google rejects the refresh token, sign
-in through `agy` again.
+Kodebar does not show wallet prompts or write directly to shared credentials.
+When an access token expires or is rejected with 401, Kodebar invokes
+`agy models` once non-interactively (with a 15-second timeout) so `agy`
+refreshes its own session using its built-in OAuth client, then re-reads the
+fresh token. No separate `~/.config/kodebar/antigravity-oauth.json` file or
+OAuth client secret is needed. If the session is still expired after refresh,
+sign in through `agy` again.
 
 Run `kodebar status --json` and look for the top-level `antigravity` entry.
 Its `quotaGroups` contain the measured quota windows and reset times.
@@ -43,24 +49,6 @@ Hub client identity. The protocol may change. A quota access denial can mean
 account eligibility restrictions; signing in again does not guarantee access.
 Legacy `~/.gemini/oauth_creds.json`, IDE SQLite state, and local language-server
 Probes are not used by this implementation.
-
-Token refresh requires OAuth client metadata matching the installed Antigravity
-application. Kodebar does not bundle an OAuth client ID or client secret.
-Store the matching installed-app values outside the repository:
-
-```json
-{
-  "clientId": "<installed-app client ID>",
-  "clientSecret": "<installed-app client secret>"
-}
-```
-
-Save this as `~/.config/kodebar/antigravity-oauth.json` with `0600` permissions.
-Kodebar honors an absolute `XDG_CONFIG_HOME` instead of `~/.config` when set.
-Alternatively, set both `ANTIGRAVITY_OAUTH_CLIENT_ID` and
-`ANTIGRAVITY_OAUTH_CLIENT_SECRET` in the backend environment. Set both values
-from the same installed-app client. Environment variables take precedence.
-An access token that is still valid can be probed without this metadata.
 
 
 ## OpenCode Go login or usage fails
@@ -148,17 +136,21 @@ It also appears when no quota Provider has data.
 
 ## X Premium shared subscription
 
-Kodebar reads the existing Grok CLI login from `~/.grok/auth.json`.
+Kodebar requires the `grok` CLI to be installed (skipping X Premium if missing)
+and reads the existing Grok CLI login from `~/.grok/auth.json`.
 An absolute `GROK_HOME` overrides that directory.
 The Credential File must have mode `0600`.
-Kodebar never writes or refreshes the shared Grok credentials.
+Kodebar never writes to `~/.grok/auth.json` directly.
 
 1. If Grok is not signed in, run `grok login`.
 2. Run `kodebar login x-premium` to verify billing access.
 3. Run `kodebar poll` to update the Snapshot.
 
-When the access token expires, sign in with Grok again.
-Kodebar reports an expired token instead of changing the shared session.
+Grok's OIDC access token expires every 6 hours. When `expires_at` is reached
+or the billing API returns 401, Kodebar invokes `grok models` once
+non-interactively so `grok` refreshes `~/.grok/auth.json` using its own lock
+protocol (`auth.json.lock` / `auth.json.commit.lock`), then re-reads the fresh
+token. If the refresh token itself has expired, run `grok login` again.
 
 The Probe sends the access token to
 `https://cli-chat-proxy.grok.com/v1/billing?format=credits`.
@@ -280,7 +272,9 @@ internal and undocumented, so it can change without notice.
 
 Do not copy, extract, or paste ChatGPT access tokens into Kodebar configuration.
 The Credential File must come from the normal ChatGPT sign-in flow and must
-remain mode `0600`. If it is missing, or the Probe receives 401, sign in with
-ChatGPT in Codex again and let that application replace its session file.
-Kodebar does not ask users to manage the token themselves. See
+remain mode `0600`. Kodebar skips probing ChatGPT if the `codex` CLI is not
+installed. When the access token expires or returns 401, Kodebar invokes
+`codex debug models` once non-interactively so Codex refreshes `~/.codex/auth.json`,
+then retries the usage Probe. If the session is still rejected, sign in with
+ChatGPT in Codex again. See
 [PRD §5.3.1](../PRD.md#531-chatgpt-subscription-plan-probe).

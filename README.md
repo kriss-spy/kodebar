@@ -2,7 +2,7 @@
 
 > Linux-native AI provider usage tracker for the OpenCode ecosystem. Standalone backend + KDE Plasma Plasmoid frontend. No upstream CLI dependency.
 
-**Status:** v0.4.0 adds account controls to all five visible provider cards.
+**Status:** v0.5.0-rc.1 migrates CLI-backed providers to CLI-gated probing and on-demand CLI token refresh, and fixes unified Antigravity quota probing.
 
 ---
 
@@ -42,7 +42,9 @@ Kodebar backend (native, DE-agnostic)            →  Plasmoid (QML)
 
 Antigravity, OpenCode Go, and ChatGPT plan usage are the primary quota Providers. OpenCode Zen balance is optional. ChatGPT tracks subscription quota, not pay-as-you-go OpenAI API usage. Claude and OpenRouter remain out of scope. Gemini via API key is not tracked (pay-per-use, no quota window). Other browser-cookie-based providers remain out of scope. X Premium reads the shared subscription allowance through the Grok billing API; legacy X-only plans are not verified.
 
-Antigravity uses its current quota-summary API. Kodebar reads `agy` credentials from Linux Secret Service (`service=gemini`, first `username=antigravity`, then `username=antigravity-unified`), with `~/.gemini/antigravity-cli/antigravity-oauth-token` as the file fallback. It refreshes expired access tokens in memory without changing the shared session. Token refresh requires matching OAuth client metadata in the private local config or environment; see [Antigravity setup](docs/troubleshooting.md#antigravity-does-not-appear). Legacy Gemini CLI credentials and its retired Code Assist quota endpoint are not used.
+Antigravity uses its current quota-summary API. Kodebar checks that `agy` is installed (skipping the Provider if not), reads `agy` credentials from Linux Secret Service (`service=gemini`, first `username=antigravity`, then `username=antigravity-unified`), with `~/.gemini/antigravity-cli/antigravity-oauth-token` and `antigravity-oauth-token-unified` as file fallbacks. When an access token expires or returns 401, Kodebar invokes `agy models` once so `agy` refreshes its own session; no separate OAuth client config file is needed. Legacy Gemini CLI credentials and its retired Code Assist quota endpoint are not used.
+
+Similarly, X Premium (`grok`), ChatGPT (`codex`), and OpenCode Go (`opencode`) reuse their installed CLI's credentials and are skipped when the corresponding CLI is not installed. When a short-lived CLI access token expires (`grok` every 6 hours, `codex` every 10 days), Kodebar invokes the installed CLI once (`grok models`, `codex debug models`) to refresh its own session under the CLI's native locking protocol. Fish Audio has no upstream CLI and keeps its own OAuth session in `~/.config/kodebar/fish-audio.json`.
 
 ## Prerequisites
 
@@ -110,7 +112,7 @@ create and install the same versioned archive used for KDE Store releases:
 
 ```bash
 frontend/scripts/package-plasmoid.sh
-kpackagetool6 --type Plasma/Applet --install dist/kodebar-0.4.0.plasmoid
+kpackagetool6 --type Plasma/Applet --install dist/kodebar-0.5.0-rc.1.plasmoid
 ```
 
 The Plasmoid requires the native backend and reads its

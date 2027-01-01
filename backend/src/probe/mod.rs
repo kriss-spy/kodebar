@@ -6,6 +6,7 @@
 
 pub mod antigravity;
 pub mod chatgpt;
+pub mod cli;
 pub mod fish_audio;
 pub mod opencode_auth;
 pub mod opencode_dashboard;
